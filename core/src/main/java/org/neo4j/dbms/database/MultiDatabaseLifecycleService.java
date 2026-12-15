@@ -14,9 +14,16 @@ import static org.neo4j.function.ThrowingAction.executeAll;
 import static org.neo4j.kernel.database.NamedDatabaseId.NAMED_SYSTEM_DATABASE_ID;
 import static org.neo4j.kernel.database.NamedDatabaseId.SYSTEM_DATABASE_NAME;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.neo4j.dbms.api.DatabaseManagementException;
 import org.neo4j.dbms.api.DatabaseNotFoundHelper;
 import org.neo4j.dbms.systemgraph.TopologyGraphDbmsModel;
+import org.neo4j.kernel.database.NamedDatabaseId;
 import org.neo4j.kernel.lifecycle.Lifecycle;
 import org.neo4j.kernel.lifecycle.LifecycleAdapter;
 import org.neo4j.logging.Log;
@@ -30,7 +37,8 @@ import org.neo4j.logging.LogProvider;
  * <ol>
  *   <li>System database is created and started first via {@link SystemDatabaseStarter}.</li>
  *   <li>Default database is initialized and started via {@link DefaultDatabaseStarter}.</li>
- *   <li>All other databases are started (if ONLINE) or registered (if OFFLINE) via {@link AllDatabasesStarter}.</li>
+ *   <li>All other databases are registered via {@link AllDatabasesStarter}. ONLINE ones are then started on a
+ *       background thread so they do not delay the default database or DBMS startup.</li>
  *   <li>On shutdown, all databases are stopped with the system database stopped last via {@link AllDatabaseStopper}.</li>
  * </ol>
  *
@@ -44,6 +52,18 @@ public final class MultiDatabaseLifecycleService {
     private final Log log;
 
     private final MultiDatabaseManager multiDatabaseManager;
+
+    /**
+     * Starts ONLINE non-default databases after boot. A single thread keeps starts sequential so they do not
+     * compete with each other for memory and IO.
+     */
+    private final ExecutorService backgroundStarter = Executors.newSingleThreadExecutor(runnable -> {
+        final Thread thread = new Thread(runnable, "dozerdb-background-database-start");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private volatile boolean shuttingDown;
 
     /**
      * Constructs a new {@code MultiDatabaseLifecycleService}.
@@ -83,7 +103,9 @@ public final class MultiDatabaseLifecycleService {
     }
 
     /**
-     * Returns a lifecycle adapter that starts all non-system, non-default databases.
+     * Returns a lifecycle adapter that registers all non-system, non-default databases and starts the ONLINE
+     * ones in the background. Register it after the default database starter, so the background starts begin
+     * only once the default database is up, and after {@link #allDatabaseShutdown()}, so it is stopped first.
      *
      * @return a lifecycle for starting all other databases
      */
@@ -142,26 +164,26 @@ public final class MultiDatabaseLifecycleService {
     }
 
     /**
-     * Starts all non-system, non-default databases. ONLINE databases are created and started;
-     * OFFLINE databases are registered in the repository but not started.
+     * Registers all non-system, non-default databases and schedules the ONLINE ones to start in the background.
+     *
+     * <p>Every database is registered synchronously, so it is visible to {@code SHOW DATABASES} (as not yet online)
+     * as soon as the DBMS accepts connections; only the start is deferred. ONLINE databases start in name order so
+     * the start sequence is predictable in the logs.</p>
      *
      * <p>Note: In the future, this method should check whether a database is already started
      * before attempting to start it, similar to {@link #initDefaultDatabase()}.</p>
      */
     private synchronized void startOtherDatabases() {
-        // --- Start ONLINE databases ---
+        // --- Register ONLINE databases; start them in the background ---
+        final List<StandaloneDatabaseContext> toStart = new ArrayList<>();
         try {
-            multiDatabaseManager
-                    .listAllNamedDatabaseIds(TopologyGraphDbmsModel.DatabaseStatus.ONLINE)
-                    .forEach(namedDatabaseId -> {
-                        if (!namedDatabaseId.isSystemDatabase()
-                                && !namedDatabaseId.name().equals(defaultGdbName)) {
-                            final var context = multiDatabaseManager.createDatabase(namedDatabaseId);
-                            multiDatabaseManager.startDatabase(context);
-                        }
-                    });
+            multiDatabaseManager.listAllNamedDatabaseIds(TopologyGraphDbmsModel.DatabaseStatus.ONLINE).stream()
+                    .filter(namedDatabaseId -> !namedDatabaseId.isSystemDatabase()
+                            && !namedDatabaseId.name().equals(defaultGdbName))
+                    .sorted(Comparator.comparing(NamedDatabaseId::name))
+                    .forEach(namedDatabaseId -> toStart.add(multiDatabaseManager.createDatabase(namedDatabaseId)));
         } catch (Exception e) {
-            log.error("An error occurred trying to start ONLINE databases.", e);
+            log.error("An error occurred trying to register ONLINE databases.", e);
         }
 
         // --- Register OFFLINE databases ---
@@ -176,6 +198,34 @@ public final class MultiDatabaseLifecycleService {
                     });
         } catch (Exception e) {
             log.error("An error occurred trying to register OFFLINE databases.", e);
+        }
+
+        if (toStart.isEmpty()) {
+            return;
+        }
+        log.info("Starting %d database(s) in the background.", toStart.size());
+        backgroundStarter.execute(() -> {
+            for (final StandaloneDatabaseContext context : toStart) {
+                if (shuttingDown) {
+                    log.info("Shutdown requested; skipping the remaining background database starts.");
+                    return;
+                }
+                // Safe alongside a concurrent START DATABASE (Database.start() is synchronized and idempotent).
+                multiDatabaseManager.startDatabase(context);
+            }
+            log.info("Background database start finished.");
+        });
+    }
+
+    /**
+     * Stops scheduling background starts and waits for an in-flight start to finish, so that shutdown
+     * never races a database that is still starting.
+     */
+    private void stopBackgroundStarts() throws InterruptedException {
+        shuttingDown = true;
+        backgroundStarter.shutdown();
+        if (!backgroundStarter.awaitTermination(10, TimeUnit.MINUTES)) {
+            log.warn("A background database start did not finish within 10 minutes; continuing shutdown.");
         }
     }
 
@@ -203,6 +253,8 @@ public final class MultiDatabaseLifecycleService {
     private class AllDatabaseStopper extends LifecycleAdapter {
         @Override
         public void stop() throws Exception {
+            // Safety net: AllDatabasesStarter.stop() normally runs first and has already done this.
+            stopBackgroundStarts();
             final var standaloneDatabaseContext = getDefaultDatabaseContext();
             standaloneDatabaseContext.ifPresent(multiDatabaseManager::stopDatabase);
 
@@ -254,6 +306,11 @@ public final class MultiDatabaseLifecycleService {
         @Override
         public void start() {
             startOtherDatabases();
+        }
+
+        @Override
+        public void stop() throws InterruptedException {
+            stopBackgroundStarts();
         }
     }
 

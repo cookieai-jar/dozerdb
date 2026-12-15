@@ -89,6 +89,7 @@ public class DozerDbEditionModule extends AbstractEditionModule implements Defau
     private final CommunitySecurityLog securityLog;
     protected DatabaseStateService databaseStateService;
     private Lifecycle defaultDatabaseInitializer = new LifecycleAdapter();
+    private Lifecycle otherDatabasesStarter = new LifecycleAdapter();
     private SystemGraphComponents systemGraphComponents;
 
     /**
@@ -181,8 +182,9 @@ public class DozerDbEditionModule extends AbstractEditionModule implements Defau
         databaseStateService = new CommunityDatabaseStateService(databaseRepository);
 
         globalModule.getGlobalLife().add(databaseLifecycles.systemDatabaseStarter());
-        globalModule.getGlobalLife().add(databaseLifecycles.allDatabaseStarter());
         globalModule.getGlobalLife().add(databaseLifecycles.allDatabaseShutdown());
+        // Added to the lifecycle in registerDatabaseInitializers.
+        otherDatabasesStarter = databaseLifecycles.allDatabaseStarter();
         globalModule.getGlobalDependencies().satisfyDependency(delegate(databaseRepository));
         globalModule.getGlobalDependencies().satisfyDependency(databaseStateService);
 
@@ -327,6 +329,8 @@ public class DozerDbEditionModule extends AbstractEditionModule implements Defau
     public void registerDatabaseInitializers(GlobalModule globalModule, SystemDatabaseProvider systemDatabaseProvider) {
         registerSystemGraphInitializer(globalModule, systemDatabaseProvider);
         registerDefaultDatabaseInitializer(globalModule);
+        // After the default database; see MultiDatabaseLifecycleService#allDatabaseStarter().
+        globalModule.getGlobalLife().add(otherDatabasesStarter);
     }
 
     /**
